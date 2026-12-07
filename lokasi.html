@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#2563eb">
+<title>Bagikan Lokasi</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css">
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;font-family:Arial,system-ui,sans-serif;background:#f5faff;color:#07122b;font-size:15px;line-height:1.4}
+  .wrap{max-width:520px;margin:0 auto;padding:14px}
+  h1{font-size:19px;margin:6px 0 4px}
+  .card{background:#fff;border:1px solid #dbe5f0;border-radius:12px;padding:12px;margin-bottom:10px;box-shadow:0 1px 4px rgba(15,23,42,.07)}
+  .muted{color:#64748b;font-size:13px}
+  button{width:100%;border:0;border-radius:10px;padding:14px;font-size:16px;font-weight:900;background:#2563eb;color:#fff}
+  button.sek{background:#fff;color:#2563eb;border:1px solid #2563eb}
+  button:disabled{opacity:.5}
+  #map{height:300px;border-radius:12px;border:1px solid #dbe5f0;margin:10px 0;display:none}
+  .ok{background:#ecfdf5;border-color:#c5f3df;color:#065f46}
+  .err{background:#fff1f2;border-color:#ffd0d6;color:#9f1239}
+  #status{font-size:14px;font-weight:700;margin:6px 0}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1 id="judul">📍 Bagikan Lokasi Rumah</h1>
+  <div class="card">
+    <div class="muted" id="label">Untuk sasaran imunisasi:</div>
+    <div style="font-size:17px;font-weight:900" id="nama">-</div>
+    <p class="muted" style="margin-bottom:0" id="ket">Lokasi hanya dipakai petugas UPT Puskesmas Lawawoi untuk memudahkan kunjungan imunisasi. <b>Lakukan saat Anda sedang berada di rumah.</b></p>
+  </div>
+
+  <div id="langkah1">
+    <button id="btnGPS">Bagikan Lokasi Saya</button>
+    <p class="muted">Jika muncul pertanyaan izin lokasi, pilih <b>Izinkan</b>.</p>
+  </div>
+
+  <div id="status"></div>
+  <div id="map"></div>
+
+  <div id="langkah2" style="display:none">
+    <p class="muted" id="petunjuk">Pastikan titik biru ada di tempat yang benar. Jika belum tepat, <b>geser titik</b> atau <b>ketuk peta</b> di posisi yang benar.</p>
+    <button id="btnSimpan">Simpan Lokasi Ini</button>
+    <button class="sek" id="btnUlang" style="margin-top:8px">Ambil Ulang</button>
+  </div>
+  <div id="hasil"></div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore-compat.js"></script>
+<script>
+(function(){
+  'use strict';
+  const firebaseConfig={apiKey:"AIzaSyBEqXlzAL09Y8Iwu0qgAgPrjIl8MYXVS5Q",authDomain:"sipakainge-1fa81.firebaseapp.com",projectId:"sipakainge-1fa81",storageBucket:"sipakainge-1fa81.firebasestorage.app",messagingSenderId:"114027789254",appId:"1:114027789254:web:5eb6b51ea7e481a45b10c7",measurementId:"G-S9QFXF6K5X"};
+  const q=new URLSearchParams(location.search);
+  const id=(q.get('id')||'').trim(), nama=(q.get('n')||'').trim();
+  const posyandu=q.get('jenis')==='posyandu';
+  const petugas=posyandu||q.get('s')==='petugas';
+  const KOLEKSI=posyandu?'Lokasi_Posyandu':'Imunisasi_YA';   // titik rumah disimpan sebagai field di dokumen anak
+  const lat0=parseFloat(q.get('lat0')), lng0=parseFloat(q.get('lng0'));
+  const adaLama=isFinite(lat0)&&isFinite(lng0);
+  const $=i=>document.getElementById(i);
+  $('nama').textContent=nama||'-';
+
+  if(posyandu){
+    document.title='Tandai Lokasi Posyandu';
+    $('judul').textContent='📍 Tandai Lokasi Posyandu';
+    $('label').textContent='Posyandu yang ditandai:';
+    $('ket').innerHTML='<b>Lakukan saat Anda berdiri di depan/halaman bangunan posyandu</b>, bukan di dalam ruangan. Tunggu sampai akurasi sekitar 20 m atau lebih kecil, lalu periksa titiknya di peta.';
+  }else if(petugas){
+    document.title='Tandai Lokasi Rumah Sasaran';
+    $('judul').textContent='📍 Tandai Lokasi Rumah (Petugas)';
+    $('label').textContent='Sasaran yang ditandai:';
+    $('ket').innerHTML='<b>Lakukan saat Anda berdiri di rumah sasaran</b> (sebaiknya di halaman/depan rumah). Titik ini bisa digeser sebelum disimpan.';
+  }
+
+  if(!id){
+    $('langkah1').style.display='none';
+    $('hasil').innerHTML='<div class="card err">Tautan tidak valid. Mohon minta tautan baru dari petugas.</div>';
+    return;
+  }
+
+  let peta=null,marker=null,lingkar=null,watchId=null,posisi=null;
+
+  function jarakM(a,b,c,d){
+    const R=6371000,r=Math.PI/180,dLa=(c-a)*r,dLo=(d-b)*r;
+    const h=Math.sin(dLa/2)**2+Math.cos(a*r)*Math.cos(c*r)*Math.sin(dLo/2)**2;
+    return 2*R*Math.asin(Math.sqrt(h));
+  }
+
+  function siapPeta(lat,lng,zoom){
+    $('map').style.display='block';
+    if(!peta){
+      peta=L.map('map').setView([lat,lng],zoom);
+      L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'© OpenStreetMap'}).addTo(peta);
+      peta.on('click',e=>setPosisi(e.latlng.lat,e.latlng.lng,0,true));
+      if(adaLama){
+        L.circleMarker([lat0,lng0],{radius:9,color:'#fff',weight:2,fillColor:'#64748b',fillOpacity:.95}).addTo(peta).bindTooltip('Titik lama',{permanent:true,direction:'top',offset:[0,-8]});
+      }
+    }
+    setTimeout(()=>peta.invalidateSize(),60);
+  }
+  function setPosisi(lat,lng,acc,manual){
+    posisi={lat,lng,acc:acc||0,manual:!!manual};
+    if(!marker){
+      marker=L.marker([lat,lng],{draggable:true}).addTo(peta);
+      lingkar=L.circle([lat,lng],{radius:acc||0,color:'#2563eb',weight:1,fillOpacity:.1}).addTo(peta);
+      marker.on('dragend',()=>{const p=marker.getLatLng();setPosisi(p.lat,p.lng,0,true)});
+    }else{
+      marker.setLatLng([lat,lng]);lingkar.setLatLng([lat,lng]);lingkar.setRadius(acc||0);
+    }
+    $('langkah2').style.display='block';
+  }
+  function berhenti(){if(watchId!==null){navigator.geolocation.clearWatch(watchId);watchId=null}}
+
+  // titik lama (jika ada) langsung ditampilkan sebagai pembanding
+  if(adaLama){
+    siapPeta(lat0,lng0,17);
+    $('status').textContent='Titik lama ditampilkan (abu-abu). Tekan "Bagikan Lokasi Saya" untuk mengambil titik GPS yang baru.';
+  }
+
+  $('btnGPS').onclick=ambil;
+  $('btnUlang').onclick=ambil;
+
+  function ambil(){
+    $('hasil').innerHTML='';
+    if(!navigator.geolocation){gagalGPS('Perangkat ini tidak mendukung lokasi. Ketuk peta di posisi yang benar.');return}
+    $('status').textContent='Mengambil lokasi… mohon tunggu beberapa detik.';
+    $('btnGPS').disabled=true;
+    berhenti();
+    let terbaik=null;
+    const selesai=()=>{
+      berhenti(); $('btnGPS').disabled=false;
+      if(terbaik){
+        $('status').textContent='Lokasi ditemukan (akurasi sekitar '+Math.round(terbaik.acc)+' m).'+(terbaik.acc>50?' Akurasi kurang baik, sebaiknya ke tempat terbuka lalu Ambil Ulang, atau geser titik.':'');
+      }
+    };
+    const timer=setTimeout(selesai,14000);
+    watchId=navigator.geolocation.watchPosition(p=>{
+      const c=p.coords;
+      if(!terbaik||c.accuracy<terbaik.acc){
+        terbaik={lat:c.latitude,lng:c.longitude,acc:c.accuracy};
+        siapPeta(terbaik.lat,terbaik.lng,18);
+        peta.setView([terbaik.lat,terbaik.lng],18);
+        setPosisi(terbaik.lat,terbaik.lng,terbaik.acc,false);
+      }
+      if(c.accuracy<=20){clearTimeout(timer);selesai()}
+    },err=>{
+      clearTimeout(timer); berhenti(); $('btnGPS').disabled=false;
+      if(err.code===1)gagalGPS('Izin lokasi ditolak. Aktifkan izin lokasi untuk halaman ini di pengaturan browser, lalu coba lagi. Atau ketuk peta di posisi yang benar.');
+      else gagalGPS('Lokasi belum bisa diambil. Pastikan GPS/Lokasi HP aktif, lalu coba lagi. Atau ketuk peta di posisi yang benar.');
+    },{enableHighAccuracy:true,timeout:20000,maximumAge:0});
+  }
+  function gagalGPS(msg){
+    $('status').textContent=msg;
+    if(!peta)siapPeta(-3.9,119.75,12);
+  }
+
+  $('btnSimpan').onclick=async()=>{
+    if(!posisi)return;
+    const b=$('btnSimpan'); b.disabled=true; b.textContent='Menyimpan…';
+    try{
+      if(!firebase.apps.length)firebase.initializeApp(firebaseConfig);
+      const data={
+        lat:Math.round(posisi.lat*1e6)/1e6,
+        lng:Math.round(posisi.lng*1e6)/1e6,
+        acc:Math.round(posisi.acc||0),
+        t:firebase.firestore.FieldValue.serverTimestamp(),
+        src:petugas?'PETUGAS':'SASARAN'
+      };
+      const ref=firebase.firestore().collection(KOLEKSI).doc(id);
+      if(posyandu){
+        data.desa=(q.get('d')||'').trim();data.pos=(q.get('p')||'').trim();
+        await ref.set(data);
+      }else{
+        // update(), bukan set(): jika dokumen anak tidak ada, gagal dengan jelas dan tidak membuat dokumen kosong
+        const iso=new Date().toISOString();
+        await ref.update({
+          Lat_Rumah:data.lat,Lng_Rumah:data.lng,Akurasi_Rumah:data.acc,
+          Tgl_Lokasi:iso,Sumber_Lokasi:data.src,Updated_At:iso
+        });
+      }
+      $('langkah2').style.display='none'; $('langkah1').style.display='none';
+      $('status').textContent='';
+      let selisih='';
+      if(adaLama){
+        const m=Math.round(jarakM(lat0,lng0,data.lat,data.lng));
+        selisih=' Selisih dengan titik lama: <b>'+(m>=1000?(m/1000).toFixed(1).replace('.',',')+' km':m+' m')+'</b>'+(m>100?' (titik lama kemungkinan keliru).':'.');
+      }
+      $('hasil').innerHTML=petugas
+        ?'<div class="card ok"><b>Tersimpan.</b> '+(posyandu?'Titik posyandu':'Titik rumah')+' sudah masuk ke peta.'+selisih+'<br><a href="./index.html">Kembali ke aplikasi</a> lalu tekan ↻ di halaman Peta.</div>'
+        :'<div class="card ok"><b>Terima kasih.</b> Lokasi rumah sudah tersimpan dan dapat dilihat petugas Puskesmas.</div>';
+    }catch(e){
+      b.disabled=false; b.textContent='Simpan Lokasi Ini';
+      $('hasil').innerHTML=(e&&e.code==='not-found')
+        ?'<div class="card err">Data anak belum ditemukan di server. Mohon hubungi petugas Puskesmas untuk menyinkronkan data, lalu coba lagi.</div>'
+        :'<div class="card err">Gagal menyimpan. Periksa sinyal internet lalu tekan Simpan lagi.</div>';
+    }
+  };
+})();
+</script>
+</body>
+</html>
